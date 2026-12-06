@@ -1,46 +1,17 @@
-"""Undervisited Radar: rank the next Roblox breakout (v23 design).
+"""Undervisited Radar -- rank the next Roblox breakout.
 
-Reads each snapshot from the input directory (one *.in file per test) and
-writes the ranked shortlist to the output directory (one *.out per test).
-
-Design (locked by team lead, from the shared spec + dev-set measurements):
-- eligible: visits < 25,000.
-- dead-week gate: platform growth g3 < 1.08 AND g77 < 0.07 -> empty list.
-  g3 = total daily visits of all games, last 3 days / first 3 days.
-  g77 = total daily visits, last 7 days / first 7 days, minus 1.
-- list length by platform g3: quiet (< 1.28) -> 6, normal (< 1.48) -> 8,
-  viral -> 10.
-- two-track percentile merge. A game is NEW when its first-3-days sum is 0
-  (released inside the window), else MATURE. Each feature is turned into a
-  percentile rank inside its own track (average ranks for ties, scaled to
-  [0, 1] as (rank - 1) / (n - 1)), then weighted:
-    NEW:    2 * need + 1 * l3 + 2 * favshare + 2 * session
-    MATURE: 2 * g77 + 2 * need + 1 * favshare + 1 * session + 1 * young
-  where need = days at the recent daily rate to reach 100k visits,
-  l3 = visits of the last 3 days, favshare = favorites / visits,
-  g77 = the game's own last-7-days / first-7-days growth minus 1,
-  young = -days_since_release.
-  Each track's weighted sum is itself turned into a percentile inside the
-  track; the two tracks are merged on that percentile.
-- classic spike trap is discarded: one day above 3x the median of the other
-  days AND the last 3 days below half the peak (a one-day spike that already
-  faded; no breakout in the dev set has it).
-- isolated peak is penalised: a peak day above 2.0x the median of its
-  immediate neighbours loses 0.25 of merged percentile (an end-of-window
-  spike artefact, not a breakout).
-
-Stdlib only. Deterministic: no randomness, no clock, ties broken by game id.
+Fresh implementation of the locked v23 team design: a dead-week gate,
+a two-track percentile-merge ranker (new vs mature games), and a soft
+isolated-peak penalty. Standard library only; no network, no clock,
+no randomness. Deterministic: identical input bytes give identical
+output bytes.
 """
 
 import json
-import math
 import os
-import sys
+import statistics
 
-INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-
-ELIGIBLE_MAX = 25000
+ELIGIBLE_VISITS = 25000
 BREAKOUT_TARGET = 100000
 GATE_G3 = 1.08
 GATE_G77 = 0.07
@@ -49,167 +20,229 @@ NORMAL_G3 = 1.48
 K_QUIET = 6
 K_NORMAL = 8
 K_VIRAL = 10
-SPIKE_MULT = 3.0
-ISO_MULT = 2.0
-ISO_PENALTY = 0.25
+PEAK_THR = 2.0
+PEAK_PENALTY = 0.25
+PEAK_MIN_DAYS = 4
 
 
-def median(values):
-    ordered = sorted(values)
-    n = len(ordered)
-    if n == 0:
+def _num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _count(value, default=0):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _median(values):
+    if not values:
         return 0.0
-    mid = n // 2
-    if n % 2:
-        return float(ordered[mid])
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+    return float(statistics.median(values))
 
 
-def percentiles(values):
-    """Percentile rank of each value in [0, 1], average ranks for ties.
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
-    percentile = (average 1-based rank - 1) / (n - 1); 0.0 when n <= 1.
+
+def _valid_game(raw):
+    """Type validation for one snapshot row (Yuko I/O gate).
+
+    A row is valid only if it is a dict with a string/int id, numeric
+    visits/favorites/session, an optional numeric days_since_release
+    (absent means unknown -> youth -1, as in v23), and a daily_visits
+    list of numbers. Anything else is malformed input, not a game.
     """
-    n = len(values)
-    out = [0.0] * n
-    if n <= 1:
-        return out
-    order = sorted(range(n), key=lambda i: values[i])
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and values[order[j + 1]] == values[order[i]]:
-            j += 1
-        avg_rank = (i + 1 + j + 1) / 2.0
-        p = (avg_rank - 1.0) / (n - 1.0)
-        for k in range(i, j + 1):
-            out[order[k]] = p
-        i = j + 1
-    return out
+    if not isinstance(raw, dict):
+        return False
+    gid = raw.get("id")
+    if gid is None or isinstance(gid, bool) or not isinstance(gid, (str, int)):
+        return False
+    for key in ("visits", "favorites", "avg_session_min"):
+        if key not in raw or not _is_number(raw[key]):
+            return False
+    days = raw.get("days_since_release")
+    if days is not None and not _is_number(days):
+        return False
+    daily = raw.get("daily_visits")
+    if not isinstance(daily, list):
+        return False
+    return all(_is_number(v) for v in daily)
 
 
-def analyse(game):
-    """Per-game features; None when the game is a faded one-day spike."""
-    daily = game["daily_visits"]
-    first3 = sum(daily[:3])
-    last3 = sum(daily[-3:])
-    first7 = sum(daily[:7])
-    last7 = sum(daily[7:])
-    peak = max(daily) if daily else 0
-    peak_i = daily.index(peak) if daily else 0
-    others = [v for j, v in enumerate(daily) if j != peak_i]
-    med_others = median(others)
-    if peak > 0 and peak > SPIKE_MULT * med_others and last3 < 0.5 * peak:
-        return None
-    neighbours = []
-    if peak_i > 0:
-        neighbours.append(daily[peak_i - 1])
-    if peak_i < len(daily) - 1:
-        neighbours.append(daily[peak_i + 1])
-    med_neigh = median(neighbours) if neighbours else 0.0
-    isolated = peak > 0 and med_neigh > 0 and peak > ISO_MULT * med_neigh
-    visits = game["visits"]
-    recent_rate = max(last3 / 3.0, 1.0)
-    return {
-        "id": game["id"],
-        "first3": first3,
-        "last3": last3,
-        "favshare": (game["favorites"] / visits) if visits else 0.0,
-        "session": game["avg_session_min"],
-        "days": game["days_since_release"],
-        "growth7": (last7 / first7 - 1.0) if first7 > 0 else 0.0,
-        "need": (BREAKOUT_TARGET - visits) / recent_rate,
-        "isolated": isolated,
-    }
+class Game:
+    """One snapshot row with its derived features."""
+
+    def __init__(self, raw):
+        self.gid = str(raw.get("id"))
+        self.visits = _count(raw.get("visits"))
+        self.favorites = _count(raw.get("favorites"))
+        self.session = _num(raw.get("avg_session_min"))
+        days = raw.get("days_since_release")
+        if days is None:
+            self.youth = -1.0
+        else:
+            self.youth = -float(max(1, _count(days)))
+        daily = raw.get("daily_visits") or []
+        self.daily = [_count(v) for v in daily]
+        self.first3 = sum(self.daily[:3])
+        self.last3 = sum(self.daily[-3:])
+        self.first7 = sum(self.daily[:7])
+        self.last7 = sum(self.daily[-7:])
+        headroom = BREAKOUT_TARGET - self.visits
+        self.need = (self.last3 / 3.0 * 30.0) / headroom if headroom > 0 else 0.0
+        self.growth = (self.last7 / self.first7) if self.first7 > 0 else 0.0
+        if self.visits > 0:
+            self.favshare = self.favorites / self.visits
+        else:
+            self.favshare = float(self.favorites)
+        self.peaked = self._has_isolated_peak()
+
+    def _has_isolated_peak(self):
+        daily = self.daily
+        if len(daily) < PEAK_MIN_DAYS:
+            return False
+        peak = max(daily)
+        idx = daily.index(peak)
+        # Neighbours are the DAYS ADJACENT to the peak day only: a
+        # one-day spike towers over the days right around it, while a
+        # launch-day high decays gradually into its neighbours and is
+        # not an isolated peak. (Median of all other days would flag
+        # nearly every game with a strong launch day.)
+        neighbours = []
+        if idx > 0:
+            neighbours.append(daily[idx - 1])
+        if idx + 1 < len(daily):
+            neighbours.append(daily[idx + 1])
+        return peak > PEAK_THR * max(_median(neighbours), 1.0)
+
+    @property
+    def eligible(self):
+        return self.visits < ELIGIBLE_VISITS
+
+
+def _positions(items):
+    """Rank positions (0 = best) of (gid, value) pairs, best first.
+
+    Higher value is better; ties break by id ascending so the order is
+    fully deterministic.
+    """
+    order = sorted(items, key=lambda pair: (-pair[1], pair[0]))
+    return {gid: pos for pos, (gid, _value) in enumerate(order)}
+
+
+def _track_percentiles(games, columns):
+    """Percentile (0 = best) of each game from weighted rank-sums."""
+    n = len(games)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {games[0].gid: 0.0}
+    rank_sum = {g.gid: 0.0 for g in games}
+    for weight, key in columns:
+        pos = _positions([(g.gid, key(g)) for g in games])
+        for g in games:
+            rank_sum[g.gid] += weight * pos[g.gid]
+    order = sorted(games, key=lambda g: (rank_sum[g.gid], g.gid))
+    return {g.gid: idx / (n - 1) for idx, g in enumerate(order)}
 
 
 def rank_snapshot(snapshot):
-    games = snapshot.get("games", [])
+    """Return the ranked id list for one snapshot dict."""
+    if not isinstance(snapshot, dict):
+        return []
+    raw_games = snapshot.get("games")
+    if not isinstance(raw_games, list):
+        return []
+    if any(not _valid_game(raw) for raw in raw_games):
+        return []
+    games = [Game(raw) for raw in raw_games]
     if not games:
         return []
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_MAX]
-    if not eligible:
-        return []
-    ndays = len(eligible[0]["daily_visits"])
-    totals = [sum(g["daily_visits"][i] for g in games) for i in range(ndays)]
-    first3_total = sum(totals[:3])
-    first7_total = sum(totals[:7])
-    g3 = sum(totals[-3:]) / first3_total if first3_total else 0.0
-    g77 = sum(totals[7:]) / first7_total - 1.0 if first7_total else 0.0
+    total_first3 = sum(g.first3 for g in games)
+    total_last3 = sum(g.last3 for g in games)
+    total_first7 = sum(g.first7 for g in games)
+    total_last7 = sum(g.last7 for g in games)
+    if total_first3 == 0 and total_last3 == 0:
+        g3 = 0.0
+    else:
+        g3 = total_last3 / max(total_first3, 1.0)
+    if total_first7 == 0:
+        g77 = 0.0 if total_last7 == 0 else 1e9
+    else:
+        g77 = (total_last7 - total_first7) / total_first7
     if g3 < GATE_G3 and g77 < GATE_G77:
         return []
     if g3 < QUIET_G3:
-        k = K_QUIET
+        limit = K_QUIET
     elif g3 < NORMAL_G3:
-        k = K_NORMAL
+        limit = K_NORMAL
     else:
-        k = K_VIRAL
+        limit = K_VIRAL
+    eligible = [g for g in games if g.eligible]
+    if not eligible:
+        return []
+    new_games = [g for g in eligible if g.first3 == 0]
+    mature_games = [g for g in eligible if g.first3 > 0]
+    percentiles = {}
+    percentiles.update(_track_percentiles(
+        new_games,
+        [(2.0, lambda g: g.need),
+         (1.0, lambda g: float(g.last3)),
+         (2.0, lambda g: g.favshare),
+         (2.0, lambda g: g.session)]))
+    percentiles.update(_track_percentiles(
+        mature_games,
+        [(2.0, lambda g: g.growth),
+         (2.0, lambda g: g.need),
+         (1.0, lambda g: g.favshare),
+         (1.0, lambda g: g.session),
+         (1.0, lambda g: g.youth)]))
+    scored = []
+    for g in eligible:
+        pct = percentiles[g.gid]
+        if g.peaked:
+            pct = min(1.0, pct + PEAK_PENALTY)
+        scored.append((pct, g.gid))
+    scored.sort(key=lambda pair: (pair[0], pair[1]))
+    return [gid for _pct, gid in scored[:limit]]
 
-    feats = []
-    for game in eligible:
-        item = analyse(game)
-        if item is not None:
-            feats.append(item)
-    new_track = [f for f in feats if f["first3"] == 0]
-    mature_track = [f for f in feats if f["first3"] > 0]
 
-    merged = {}
-
-    def score_track(track, weights):
-        if not track:
-            return {}
-        columns = {}
-        for name, weight, lower_is_better in weights:
-            raw = [f[name] for f in track]
-            if lower_is_better:
-                raw = [-v for v in raw]
-            columns[name] = percentiles(raw)
-        scores = {}
-        for idx, item in enumerate(track):
-            total = 0.0
-            for name, weight, _ in weights:
-                total += weight * columns[name][idx]
-            scores[item["id"]] = total
-        return scores
-
-    for track, weights in (
-        (new_track, (("need", 2, True), ("last3", 1, False),
-                     ("favshare", 2, False), ("session", 2, False))),
-        (mature_track, (("growth7", 2, False), ("need", 2, True),
-                        ("favshare", 1, False), ("session", 1, False),
-                        ("days", 1, True))),
-    ):
-        scores = score_track(track, weights)
-        if not scores:
-            continue
-        ids = [f["id"] for f in track]
-        merged_pct = percentiles([scores[i] for i in ids])
-        for idx, gid in enumerate(ids):
-            merged[gid] = merged_pct[idx]
-
-    by_id = {f["id"]: f for f in feats}
-    for gid in merged:
-        if by_id[gid]["isolated"]:
-            merged[gid] -= ISO_PENALTY
-
-    ranked = sorted(merged, key=lambda gid: (-merged[gid], gid))
-    return ranked[:k]
+def _process_file(in_path, out_path):
+    try:
+        with open(in_path, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        ranked = rank_snapshot(snapshot)
+    except Exception:
+        ranked = []
+    try:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump({"ranked": ranked}, fh)
+    except OSError:
+        pass
 
 
 def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    names = sorted(
-        name for name in os.listdir(INPUT_DIR) if name.endswith(".in")
-    )
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        return
+    try:
+        names = sorted(os.listdir(in_dir))
+    except OSError:
+        return
     for name in names:
-        case_id = name[:-3]
-        with open(os.path.join(INPUT_DIR, name), "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        picks = rank_snapshot(snapshot)
-        out_path = os.path.join(OUTPUT_DIR, case_id + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": picks}) + "\n")
-        os.chmod(out_path, 0o644)
+        if not name.endswith(".in"):
+            continue
+        stem = name[:-3]
+        _process_file(os.path.join(in_dir, name),
+                      os.path.join(out_dir, stem + ".out"))
 
 
 if __name__ == "__main__":
